@@ -4,15 +4,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "apiDecoders.h"
 #include "apiGUI.h"
+#include "apiMusicLibrary.h"
 #include "apiOptions.h"
 #include "apiPlayer.h"
 #include "apiPlugin.h"
@@ -29,6 +32,8 @@ constexpr int maxFftSize = maxAdaptiveFftSize * fftMultipliers.back();
 constexpr int decodeBlockFrames = 4096;
 constexpr int baseStripHeight = 35;
 constexpr int maxHeightMultiplier = 4;
+constexpr int logPercentStep = 5;
+constexpr int logScaleMax = 100 / logPercentStep;
 constexpr double minimumDisplayDb = -68;
 constexpr double maximumDisplayDb = -15;
 constexpr int paletteLevels = 512;
@@ -114,9 +119,164 @@ SpectrumSettings loadSettings() {
     if (height >= 1 && height <= maxHeightMultiplier) result.height = height;
     result.followTrack = readInt(followKey, result.followTrack) == 1;
     const int percent = std::clamp(readInt(logPercentKey, result.logPercent), 0, 100);
-    result.logPercent = 5 * ((percent + 2) / 5);
+    result.logPercent = logPercentStep * ((percent + logPercentStep / 2) / logPercentStep);
     return result;
 }
+
+void focusPlayingFileInLibrary() {
+    // The library SDK exposes the table for reading. Resolve the built-in focus action by name.
+    const auto runtime = GetModuleHandleW(L"AIMP.Runtime.dll");
+    if (!runtime) return;
+    const auto make = std::bit_cast<void (*)(void**, const wchar_t*, int)>(GetProcAddress(runtime,
+        "_ZN6System18_UStrFromPWCharLenERNS_13UnicodeStringEPwi"));
+    const auto clear = std::bit_cast<void (*)(void**)>(GetProcAddress(runtime, "_ZN6System8_UStrClrEPv"));
+    const auto findForm = std::bit_cast<void* (*)(void*)>(GetProcAddress(runtime,
+        "_ZN6System7Classes19FindGlobalComponentENS_13UnicodeStringE"));
+    const auto findComponent = std::bit_cast<void* (*)(void*, void*)>(GetProcAddress(runtime,
+        "_ZN6System7Classes10TComponent13FindComponentENS_13UnicodeStringE"));
+    const auto execute = std::bit_cast<bool (*)(void*)>(GetProcAddress(runtime,
+        "_ZN3Vcl8Actnlist13TCustomAction7ExecuteEv"));
+    if (!make || !clear || !findForm || !findComponent || !execute) return;
+
+    void* name = nullptr;
+    constexpr wchar_t formName[] = L"AIMPMainForm";
+    make(&name, formName, std::size(formName) - 1);
+    void* form = findForm(name);
+    clear(&name);
+    if (!form) return;
+    constexpr wchar_t actionName[] = L"acPlayableFileFindInML";
+    make(&name, actionName, std::size(actionName) - 1);
+    void* action = findComponent(form, name);
+    clear(&name);
+    if (action) execute(action);
+}
+
+class LibraryTrackFocus {
+    static constexpr wchar_t windowClass[] = L"BetterAIMP.LibraryTrackFocus";
+    static constexpr UINT_PTR timerId = 1;
+    static constexpr UINT pollIntervalMs = 200;
+    static constexpr ULONGLONG restoreTimeoutMs = 2000;
+    AimpPtr<IAIMPServiceMusicLibraryUI> library;
+    AimpPtr<IAIMPPlaylistItem> track;
+    AimpPtr<IAIMPString> filename;
+    std::wstring folder;
+    std::wstring playingFolder;
+    ULONGLONG restoreUntil = 0;
+    HWND timerWindow = nullptr;
+
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+        if (message == WM_NCCREATE) {
+            const auto create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        } else if (message == WM_TIMER && wParam == timerId) {
+            auto self = reinterpret_cast<LibraryTrackFocus*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            self->update();
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    bool containsPlayingFile(DWORD flags) const {
+        IAIMPMLFileList* rawFiles = nullptr;
+        library->GetFiles(flags, &rawFiles);
+        AimpPtr<IAIMPMLFileList> files(rawFiles);
+        if (!files) return false;
+        const auto* playingName = filename->GetData();
+        const auto length = filename->GetLength();
+        const auto count = files->GetCount();
+        for (INT32 index = 0; index < count; ++index) {
+            IAIMPString* rawName = nullptr;
+            files->GetFileName(index, &rawName);
+            AimpPtr<IAIMPString> name(rawName);
+            if (name && name->GetLength() == length &&
+                CompareStringOrdinal(name->GetData(), length, playingName, length, TRUE) == CSTR_EQUAL) return true;
+        }
+        return false;
+    }
+
+    void update() {
+        if (switchingLayout.load()) return;
+        IAIMPPlaylistItem* rawTrack = nullptr;
+        if (player->GetState() != AIMP_PLAYER_STATE_STOPPED) player->GetPlaylistItem(&rawTrack);
+        AimpPtr<IAIMPPlaylistItem> currentTrack(rawTrack);
+        if (currentTrack.get() != track.get()) {
+            track = std::move(currentTrack);
+            filename.reset();
+            playingFolder.clear();
+            restoreUntil = 0;
+        }
+        if (!track) return;
+        if (!filename) {
+            IAIMPString* rawName = nullptr;
+            track->GetValueAsObject(AIMP_PLAYLISTITEM_PROPID_FILENAME, IID_IAIMPString,
+                reinterpret_cast<void**>(&rawName));
+            filename.reset(rawName);
+        }
+        if (!filename || !filename->GetLength()) return;
+
+        IAIMPString* rawPath = nullptr;
+        library->GetGroupingFilterPath(&rawPath);
+        AimpPtr<IAIMPString> path(rawPath);
+        if (!path) return;
+        const std::wstring_view currentFolder(path->GetData(), path->GetLength());
+        const auto now = GetTickCount64();
+        if (currentFolder != folder) {
+            folder.assign(currentFolder);
+            restoreUntil = !playingFolder.empty() && folder == playingFolder ? now + restoreTimeoutMs : 0;
+        }
+        if (folder.empty()) return;
+        if (playingFolder.empty()) {
+            if (containsPlayingFile(AIMPML_GETFILES_FLAGS_FOCUSED)) playingFolder = folder;
+            return;
+        }
+        if (!restoreUntil) return;
+        if (now >= restoreUntil || containsPlayingFile(AIMPML_GETFILES_FLAGS_FOCUSED)) {
+            restoreUntil = 0;
+            return;
+        }
+        if (!containsPlayingFile(AIMPML_GETFILES_FLAGS_ALL)) return;
+        restoreUntil = 0;
+        focusPlayingFileInLibrary();
+    }
+
+public:
+    void setEnabled(bool enabled) {
+        if (enabled == (timerWindow != nullptr)) return;
+        const auto module = reinterpret_cast<HINSTANCE>(&__ImageBase);
+        if (!enabled) {
+            DestroyWindow(std::exchange(timerWindow, nullptr));
+            UnregisterClassW(windowClass, module);
+            track.reset();
+            filename.reset();
+            library.reset();
+            folder.clear();
+            playingFolder.clear();
+            restoreUntil = 0;
+            return;
+        }
+
+        IAIMPServiceMusicLibraryUI* rawService = nullptr;
+        core->QueryInterface(IID_IAIMPServiceMusicLibraryUI, reinterpret_cast<void**>(&rawService));
+        AimpPtr<IAIMPServiceMusicLibraryUI> service(rawService);
+        if (!service) return;
+        WNDCLASSW type{};
+        type.hInstance = module;
+        type.lpfnWndProc = windowProc;
+        type.lpszClassName = windowClass;
+        if (!RegisterClassW(&type)) return;
+        const auto window = CreateWindowExW(0, windowClass, nullptr, 0, 0, 0, 0, 0,
+            HWND_MESSAGE, nullptr, module, this);
+        if (window && SetTimer(window, timerId, pollIntervalMs, nullptr)) {
+            library = std::move(service);
+            timerWindow = window;
+        } else {
+            if (window) DestroyWindow(window);
+            UnregisterClassW(windowClass, module);
+        }
+    }
+};
+
+LibraryTrackFocus libraryTrackFocus;
 
 struct SpectralWindow {
     int size = 0;
@@ -733,6 +893,7 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
     IAIMPUIComboBox* stripHeight = nullptr;
     IAIMPUICheckBox* followTrack = nullptr;
     IAIMPUISlider* scale = nullptr;
+    AimpPtr<IUnknown> scaleIdentity;
     bool loading = false;
 
     bool createLabel(IAIMPServiceUI* ui, const wchar_t* caption, RECT bounds) {
@@ -751,11 +912,15 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
             !createLabel(ui, L"Логарифмическая", {271, 158, 403, 182}) ||
             FAILED(ui->CreateControl(form, form, nullptr, static_cast<IAIMPUIChangeEvents*>(this),
                 IID_IAIMPUISlider, reinterpret_cast<void**>(&scale)))) return false;
+        IUnknown* identity = nullptr;
+        if (FAILED(scale->QueryInterface(iidUnknown, reinterpret_cast<void**>(&identity)))) return false;
+        scaleIdentity.reset(identity);
         return SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_AUTOSIZE, 0)) &&
             SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_HORIZONTAL, 1)) &&
             SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUEMIN, 0)) &&
-            SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUEMAX, 20)) &&
+            SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUEMAX, logScaleMax)) &&
             SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_PAGESIZE, 1)) &&
+            SUCCEEDED(scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_MARKS, 1)) &&
             SUCCEEDED(scale->SetPlacement({ualNone, {}, {1, 1, 0, 0}, {168, 132, 386, 158}}));
     }
 
@@ -795,7 +960,7 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         window->SetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, static_cast<INT32>(values.window));
         stripHeight->SetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, values.height - 1);
         followTrack->SetValueAsInt32(AIMPUI_CHECKBOX_PROPID_STATE, values.followTrack);
-        scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, values.logPercent / 5);
+        scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, values.logPercent / logPercentStep);
         loading = false;
     }
 
@@ -805,7 +970,7 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
             FAILED(window->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &windowIndex)) ||
             FAILED(stripHeight->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &heightIndex)) ||
             FAILED(scale->GetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, &scaleIndex)) ||
-            scaleIndex < 0 || scaleIndex > 20 || heightIndex < 0 || heightIndex >= maxHeightMultiplier ||
+            scaleIndex < 0 || scaleIndex > logScaleMax || heightIndex < 0 || heightIndex >= maxHeightMultiplier ||
             factorIndex < 0 || static_cast<size_t>(factorIndex) >= fftMultipliers.size() ||
             windowIndex < 0 || static_cast<size_t>(windowIndex) >= windowNames.size()) return;
 
@@ -813,7 +978,7 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         if (FAILED(followTrack->GetValueAsInt32(AIMPUI_CHECKBOX_PROPID_STATE, &follow))) return;
         const SpectrumSettings chosen{static_cast<UINT16>(fftMultipliers[factorIndex]), static_cast<WindowFunction>(windowIndex),
             static_cast<UINT16>(heightIndex + 1), static_cast<UINT8>(follow == AIMPUI_CHECKSTATE_CHECKED),
-            static_cast<UINT8>(5 * scaleIndex)};
+            static_cast<UINT8>(logPercentStep * scaleIndex)};
         const auto previous = settings.load();
         if (chosen.sameAnalysis(previous) && chosen.followTrack == previous.followTrack) return;
         auto multiplierPath = makeString(multiplierKey);
@@ -832,7 +997,10 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         const bool resize = chosen.height != previous.height || chosen.followTrack != previous.followTrack;
         switchingLayout.store(resize);
         const bool saved = persist(chosen) && (!resize || applyStripLayout(chosen.height, chosen.followTrack));
-        if (saved) settings.store(chosen);
+        if (saved) {
+            settings.store(chosen);
+            if (chosen.followTrack != previous.followTrack) libraryTrackFocus.setEnabled(chosen.followTrack);
+        }
         switchingLayout.store(false);
         if (!saved) {
             persist(previous);
@@ -893,6 +1061,7 @@ public:
         if (window) std::exchange(window, nullptr)->Release();
         if (stripHeight) std::exchange(stripHeight, nullptr)->Release();
         if (followTrack) std::exchange(followTrack, nullptr)->Release();
+        scaleIdentity.reset();
         if (scale) std::exchange(scale, nullptr)->Release();
         if (form) {
             AimpPtr<IAIMPUIForm> oldForm(std::exchange(form, nullptr));
@@ -911,8 +1080,17 @@ public:
         }
     }
 
-    void WINAPI OnChanged(IUnknown*) override {
-        if (!loading && multiplier && window && stripHeight && followTrack && scale && optionsDialog) optionsDialog->FrameModified(this);
+    void WINAPI OnChanged(IUnknown* sender) override {
+        if (loading || !multiplier || !window || !stripHeight || !followTrack || !scale || !optionsDialog) return;
+        // AIMP's slider tracks a fractional position even when the SDK exposes an integer.
+        INT32 index = 0;
+        if (sender && sender == scaleIdentity.get() &&
+            SUCCEEDED(scale->GetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, &index))) {
+            loading = true;
+            scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, std::clamp(index, 0, logScaleMax));
+            loading = false;
+        }
+        optionsDialog->FrameModified(this);
     }
 };
 
@@ -946,7 +1124,7 @@ public:
     PChar WINAPI InfoGet(INT32 field) override {
         static wchar_t name[] = L"Static spectrogram probe";
         static wchar_t author[] = L"HellbringerOnline";
-        static wchar_t description[] = L"Better AIMP 0.1.3";
+        static wchar_t description[] = L"Better AIMP 0.1.4";
         static wchar_t empty[] = L"";
         if (field == AIMP_PLUGIN_INFO_NAME) return name;
         if (field == AIMP_PLUGIN_INFO_AUTHOR) return author;
@@ -986,6 +1164,7 @@ public:
         settings.store(loadSettings());
         result = host->RegisterExtension(IID_IAIMPServiceVisualizations, &visualizer);
         if (SUCCEEDED(result)) {
+            libraryTrackFocus.setEnabled(settings.load().followTrack);
             waveformRegistered = SUCCEEDED(host->RegisterExtension(IID_IAIMPServiceWaveform, &waveformProvider));
             if (config && SUCCEEDED(host->QueryInterface(IID_IAIMPServiceOptionsDialog,
                 reinterpret_cast<void**>(&optionsDialog)))) {
@@ -997,6 +1176,7 @@ public:
         return result;
     }
     HRESULT WINAPI Finalize() override {
+        libraryTrackFocus.setEnabled(false);
         if (waveformRegistered) core->UnregisterExtension(&waveformProvider);
         waveformRegistered = false;
         if (optionsRegistered) core->UnregisterExtension(static_cast<IAIMPOptionsDialogFrame*>(&optionsFrame));
