@@ -21,6 +21,7 @@
 #include "apiPlugin.h"
 #include "apiSkins.h"
 #include "apiVisuals.h"
+#include "cyan-orange-palette.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -46,23 +47,33 @@ IAIMPServiceFileInfo* fileInfo;
 IAIMPServiceConfig* config;
 IAIMPServiceOptionsDialog* optionsDialog;
 IAIMPUIMode* uiMode;
-IAIMPUIColorSchema* uiColorSchema;
 std::wstring skinSettingsPath;
 
-enum class WindowFunction : UINT16 { BlackmanHarris, Hann, Triangular, Hamming, Blackman, Welch };
+// Keep the orange index stable for profiles saved with the earlier palette list.
+enum class PaletteMode : UINT8 { Gray = 0, Orange = 1 };
+constexpr std::array paletteNames{L"Серая", L"Оранжевая"};
+
+enum class ChannelMode : UINT8 { Both, Left, Right };
+constexpr std::array channelNames{L"Оба", L"Левый", L"Правый"};
+
+enum class WindowFunction : UINT8 { BlackmanHarris, Hann, Triangular, Hamming, Blackman, Welch };
 constexpr std::array windowNames{L"Blackman–Harris", L"Hann", L"Triangular", L"Hamming",
     L"Blackman", L"Welch (Gaussian)"};
 
 struct SpectrumSettings {
     UINT16 multiplier;
     WindowFunction window;
-    UINT16 height;
+    UINT8 height;
     UINT8 followTrack = 0;
     UINT8 logPercent = 60;
+    ChannelMode channel = ChannelMode::Both;
+    PaletteMode palette = PaletteMode::Gray;
+
+    bool operator==(const SpectrumSettings&) const = default;
 
     bool sameAnalysis(const SpectrumSettings& other) const {
         return multiplier == other.multiplier && window == other.window && height == other.height &&
-            logPercent == other.logPercent;
+            logPercent == other.logPercent && channel == other.channel;
     }
 };
 
@@ -72,6 +83,8 @@ constexpr wchar_t windowKey[] = L"StaticSpectrogramProbe\\WindowFunction";
 constexpr wchar_t followKey[] = L"StaticSpectrogramProbe\\FollowPlayingTrack";
 constexpr wchar_t heightKey[] = L"StaticSpectrogramProbe\\HeightMultiplier";
 constexpr wchar_t logPercentKey[] = L"StaticSpectrogramProbe\\LogPercent";
+constexpr wchar_t channelKey[] = L"StaticSpectrogramProbe\\ChannelMode";
+constexpr wchar_t paletteKey[] = L"StaticSpectrogramProbe\\Palette";
 std::atomic<SpectrumSettings> settings{defaultSettings};
 std::atomic<bool> spectrumActive{false};
 std::atomic<bool> switchingLayout{false};
@@ -120,6 +133,12 @@ SpectrumSettings loadSettings() {
     result.followTrack = readInt(followKey, result.followTrack) == 1;
     const int percent = std::clamp(readInt(logPercentKey, result.logPercent), 0, 100);
     result.logPercent = logPercentStep * ((percent + logPercentStep / 2) / logPercentStep);
+    const int channel = readInt(channelKey, static_cast<int>(result.channel));
+    if (channel >= 0 && channel < static_cast<int>(channelNames.size()))
+        result.channel = static_cast<ChannelMode>(channel);
+    const int palette = readInt(paletteKey, static_cast<int>(result.palette));
+    if (palette >= 0 && palette < static_cast<int>(paletteNames.size()))
+        result.palette = static_cast<PaletteMode>(palette);
     return result;
 }
 
@@ -325,8 +344,9 @@ struct SpectralWindow {
         }
     }
 
+    template <bool keepMaximum = false>
     void computePower(const std::array<double, maxFftSize>& samples,
-                    std::array<double, maxFftSize / 2 + 1>& peaks) {
+        std::array<double, maxFftSize / 2 + 1>& peaks) {
         // Pack even and odd real samples into a single complex FFT of half the length.
         const int pairs = size / 2;
         for (int i = 0; i < pairs; ++i) {
@@ -351,7 +371,9 @@ struct SpectralWindow {
             }
         }
         const auto storePower = [&](int bin, double re, double im) {
-            peaks[bin] = re * re + im * im;
+            const double power = re * re + im * im;
+            if constexpr (keepMaximum) peaks[bin] = std::max(peaks[bin], power);
+            else peaks[bin] = power;
         };
         storePower(0, real[0] + imaginary[0], 0);
         storePower(pairs, real[0] - imaginary[0], 0);
@@ -371,31 +393,48 @@ struct SpectralWindow {
     }
 };
 
-constexpr auto makePalette(DWORD background, DWORD peak) {
-    std::array<DWORD, paletteLevels> palette{};
+constexpr DWORD darkBackground = 0x282828;
+constexpr DWORD lightBackground = 0xffffff;
+
+constexpr int colorLuma(DWORD color) {
+    return 299 * ((color >> 16) & 255) + 587 * ((color >> 8) & 255) + 114 * (color & 255);
+}
+
+constexpr DWORD interpolateColor(DWORD from, DWORD to, int position, int range) {
+    const auto channel = [=](int shift) {
+        const auto start = (from >> shift) & 255;
+        const auto end = (to >> shift) & 255;
+        return ((start * (range - position) + end * position + range / 2) / range) << shift;
+    };
+    return channel(16) | channel(8) | channel(0);
+}
+
+constexpr auto makePalette(DWORD background, bool light, PaletteMode mode) {
+    std::array<std::uint32_t, paletteLevels> palette{};
+    constexpr int range = paletteLevels - 1;
+    constexpr int lastOrangeSample = static_cast<int>(cyanOrangePalette.size()) - 1;
     for (int i = 0; i < paletteLevels; ++i) {
-        const double strength = static_cast<double>(i) / (paletteLevels - 1);
-        const auto channel = [=](int shift) {
-            const int start = (background >> shift) & 0xff;
-            const int end = (peak >> shift) & 0xff;
-            return static_cast<DWORD>(start + strength * (end - start) + .5) << shift;
-        };
-        palette[i] = channel(16) | channel(8) | channel(0);
+        DWORD color;
+        if (mode == PaletteMode::Gray) {
+            color = interpolateColor(background, light ? 0x484848 : 0xfafafa, i, range);
+        } else if (!light && i < static_cast<int>(cyanOrangeDarkTransition.size())) {
+            color = cyanOrangeDarkTransition[i];
+        } else {
+            const int position = i * lastOrangeSample;
+            const int index = position / range;
+            const int next = std::min(index + 1, lastOrangeSample);
+            color = interpolateColor(cyanOrangePalette[index], cyanOrangePalette[next], position % range, range);
+        }
+        palette[i] = i == 0 || color == 0 ? background : color;
     }
     return palette;
 }
 
-struct SpectrumColors {
-    DWORD background;
-    std::array<DWORD, paletteLevels> unplayed;
-    std::array<DWORD, paletteLevels> played;
-    int cursorBrush;
-};
-
-constexpr SpectrumColors darkColors{0x282828, makePalette(0x282828, 0xd8d8d8),
-    makePalette(0x282828, 0xde8c33), WHITE_BRUSH};
-constexpr SpectrumColors lightColors{0xffffff, makePalette(0xffffff, 0x484848),
-    makePalette(0xffffff, 0xb45b12), BLACK_BRUSH};
+constexpr auto darkCyanOrange = makePalette(darkBackground, false, PaletteMode::Orange);
+static_assert(darkCyanOrange.front() == darkBackground);
+static_assert(darkCyanOrange.back() == cyanOrangePalette.back());
+static_assert(std::all_of(darkCyanOrange.begin(), darkCyanOrange.end(),
+    [](DWORD color) { return colorLuma(color) >= colorLuma(darkBackground); }));
 
 DWORD samplePlayerBackground() {
     HWND mainWindow = nullptr;
@@ -502,20 +541,21 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
     int decodedOffset = 0;
     std::array<short, decodeBlockFrames * 2> pcm{};
     std::array<float, decodeBlockFrames * 2> floating{};
-    std::array<double, maxFftSize> samples{};
+    std::array<double, maxFftSize> samples{}, rightSamples{};
     std::array<double, maxFftSize / 2 + 1> peaks{};
     std::vector<int> bandEndBins;
-    std::vector<DWORD> unplayedPixels;
-    std::vector<DWORD> playedPixels;
+    std::vector<DWORD> pixels;
     SpectralWindow spectralWindow;
-    SpectrumColors colors = darkColors;
+    std::array<std::uint32_t, paletteLevels> palette = makePalette(darkBackground, false, defaultSettings.palette);
+    PaletteMode renderedPalette = defaultSettings.palette;
+    DWORD spectrumBackground = darkBackground;
+    int cursorBrush = WHITE_BRUSH;
     std::vector<UINT16> pixelLevels;
     bool samplingTheme = false;
     Clock::time_point nextThemeRead{};
     static constexpr UINT unknownAppearance = static_cast<UINT>(-1);
     UINT skinAppearance = unknownAppearance;
     DWORD capturedBackground = CLR_INVALID;
-    DWORD playedColor = 0xde8c33;
     SpectrumSettings analysisSettings = defaultSettings;
 
     void discardTrack() {
@@ -571,10 +611,9 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
             bandEndBins[band] = static_cast<int>(std::ceil(edge));
         }
         bandEndBins.back() = binCount + 1;
-        const DWORD backgroundPixel = colors.unplayed.front();
-        unplayedPixels.assign(static_cast<size_t>(plotHeight) * columns, backgroundPixel);
-        playedPixels.assign(unplayedPixels.size(), backgroundPixel);
-        pixelLevels.assign(unplayedPixels.size(), 0);
+        const DWORD backgroundPixel = palette.front();
+        pixels.assign(static_cast<size_t>(plotHeight) * columns, backgroundPixel);
+        pixelLevels.assign(pixels.size(), 0);
         const double framesPerColumn = static_cast<double>(frames) / columns;
         initialPass = true;
         columnStep = 16 * framesPerColumn / rate < 14 ? 8 : 16;
@@ -586,14 +625,17 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
         return true;
     }
 
-    bool moveWindow(INT64 start) {
+    bool moveWindow(INT64 start, bool bothChannels) {
         const int fftSize = spectralWindow.size;
         const INT64 delta = start - windowStart;
         if (delta == 0) return true;
+        const int primaryChannel = channels == 2 && analysisSettings.channel == ChannelMode::Right ? 1 : 0;
         int firstSample = 0;
         if (delta > 0 && delta < fftSize) {
             firstSample = fftSize - static_cast<int>(delta);
             std::move(samples.begin() + delta, samples.begin() + fftSize, samples.begin());
+            if (bothChannels)
+                std::move(rightSamples.begin() + delta, rightSamples.begin() + fftSize, rightSamples.begin());
         } else {
             const INT64 readStart = std::max<INT64>(0, start);
             const INT64 byteOffset = (clipStart + readStart) * frameBytes;
@@ -605,8 +647,12 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
         const bool isFloat = format == AIMP_DECODER_SAMPLEFORMAT_32BITFLOAT;
         const int begin = std::clamp<INT64>(-start, firstSample, fftSize);
         const int end = std::clamp<INT64>(frames - start, begin, fftSize);
-        std::fill(samples.begin() + firstSample, samples.begin() + begin, 0);
-        std::fill(samples.begin() + end, samples.begin() + fftSize, 0);
+        const auto padWindow = [&](auto& window) {
+            std::fill(window.begin() + firstSample, window.begin() + begin, 0);
+            std::fill(window.begin() + end, window.begin() + fftSize, 0);
+        };
+        padWindow(samples);
+        if (bothChannels) padWindow(rightSamples);
         for (int i = begin; i < end;) {
             if (decodedOffset == decodedFrames) {
                 const int requested = static_cast<int>(std::min<INT64>(decodeBlockFrames, unreadFrames));
@@ -617,9 +663,12 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
                 decodedOffset = 0;
             }
             const int count = std::min(end - i, decodedFrames - decodedOffset);
-            int index = decodedOffset * channels;
-            for (int j = 0; j < count; ++j, index += channels)
+            int index = decodedOffset * channels + primaryChannel;
+            for (int j = 0; j < count; ++j, index += channels) {
                 samples[i + j] = isFloat ? floating[index] : pcm[index] / 32768.0;
+                if (bothChannels)
+                    rightSamples[i + j] = isFloat ? floating[index + 1] : pcm[index + 1] / 32768.0;
+            }
             decodedOffset += count;
             i += count;
         }
@@ -629,8 +678,10 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
     bool analyzeWindow() {
         const int nyquistBin = spectralWindow.size / 2;
         const INT64 center = frames / columns * nextColumn + frames % columns * nextColumn / columns;
-        if (!moveWindow(center - nyquistBin)) return false;
+        const bool bothChannels = channels == 2 && analysisSettings.channel == ChannelMode::Both;
+        if (!moveWindow(center - nyquistBin, bothChannels)) return false;
         spectralWindow.computePower(samples, peaks);
+        if (bothChannels) spectralWindow.computePower<true>(rightSamples, peaks);
         for (int bin = 0; bin <= nyquistBin; ++bin) {
             peaks[bin] = 10 * std::log10(std::max(1e-14, peaks[bin]));
         }
@@ -652,8 +703,7 @@ class Visualization final : public IAIMPExtensionEmbeddedVisualization {
             const int y = plotHeight - 1 - band;
             const size_t pixel = static_cast<size_t>(y) * columns + nextColumn;
             std::fill_n(pixelLevels.begin() + pixel, span, colorIndex);
-            std::fill_n(unplayedPixels.begin() + pixel, span, colors.unplayed[colorIndex]);
-            std::fill_n(playedPixels.begin() + pixel, span, colors.played[colorIndex]);
+            std::fill_n(pixels.begin() + pixel, span, palette[colorIndex]);
         }
 
         // Each shorter pass fills the gaps between positions calculated on previous passes.
@@ -756,6 +806,7 @@ public:
         if (width <= 0 || height <= 0 || switchingLayout.load()) return;
         if (samplingTheme) return;
         const auto now = Clock::now();
+        DWORD background = spectrumBackground;
         if (now >= nextThemeRead) {
             nextThemeRead = now + std::chrono::seconds(1);
             if (!skinSettingsPath.empty()) {
@@ -771,23 +822,8 @@ public:
             if (uiMode) uiMode->GetValueAsInt32(AIMPUI_MODE_PROPID_STYLE, &style);
             const bool savedLight = skinAppearance != unknownAppearance ?
                 (skinAppearance & 1) == 0 : style == AIMPUI_STYLE_LIGHT;
-            const auto& fallback = savedLight ? lightColors : darkColors;
-            const DWORD background = capturedBackground == CLR_INVALID ? fallback.background : capturedBackground;
-            const int luma = 299 * ((background >> 16) & 255) +
-                587 * ((background >> 8) & 255) + 114 * (background & 255);
-            const bool light = luma >= 128000;
-            DWORD accent = light ? 0xffb45b12 : 0xffde8c33;
-            if (uiColorSchema) uiColorSchema->ApplyToARGB(&accent);
-            accent &= 0xffffff;
-            if (background != colors.background || accent != playedColor) {
-                playedColor = accent;
-                colors = {background, makePalette(background, light ? 0x484848 : 0xd8d8d8),
-                    makePalette(background, accent), light ? BLACK_BRUSH : WHITE_BRUSH};
-                for (size_t i = 0; i < pixelLevels.size(); ++i) {
-                    unplayedPixels[i] = colors.unplayed[pixelLevels[i]];
-                    playedPixels[i] = colors.played[pixelLevels[i]];
-                }
-            }
+            background = capturedBackground == CLR_INVALID ?
+                (savedLight ? lightBackground : darkBackground) : capturedBackground;
         }
         const auto selected = settings.load();
         const int newPlotHeight = std::clamp(MulDiv(baseStripHeight * selected.height,
@@ -797,11 +833,22 @@ public:
             plotHeight = newPlotHeight;
             discardTrack();
         }
+        if (background != spectrumBackground || selected.palette != renderedPalette) {
+            spectrumBackground = background;
+            renderedPalette = selected.palette;
+            const bool light = colorLuma(background) >= 128000;
+            cursorBrush = light ? BLACK_BRUSH : WHITE_BRUSH;
+            palette = makePalette(background, light, renderedPalette);
+            if (hasImage) {
+                for (size_t i = 0; i < pixelLevels.size(); ++i)
+                    pixels[i] = palette[pixelLevels[i]];
+            }
+        }
         updateImage(now);
         analyzeNextBlock();
         RECT area = {0, 0, width, height};
         const COLORREF previousBrushColor = SetDCBrushColor(canvas,
-            RGB((colors.background >> 16) & 255, (colors.background >> 8) & 255, colors.background & 255));
+            RGB((spectrumBackground >> 16) & 255, (spectrumBackground >> 8) & 255, spectrumBackground & 255));
         FillRect(canvas, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         SetDCBrushColor(canvas, previousBrushColor);
         if (!hasImage || initialPass) return;
@@ -813,28 +860,17 @@ public:
         image.bmiHeader.biHeight = -plotHeight;
         image.bmiHeader.biPlanes = 1;
         image.bmiHeader.biBitCount = 32;
-        const auto drawPixels = [&](const auto& pixels) {
-            // GDI's default mode combines discarded pixels with bitwise AND.
-            const int previousMode = SetStretchBltMode(canvas, COLORONCOLOR);
-            StretchDIBits(canvas, 0, plotTop, width, plotHeight, 0, 0, columns, plotHeight,
-                pixels.data(), &image, DIB_RGB_COLORS, SRCCOPY);
-            if (previousMode != 0) SetStretchBltMode(canvas, previousMode);
-        };
-        drawPixels(unplayedPixels);
+        // GDI's default mode combines discarded pixels with bitwise AND.
+        const int previousMode = SetStretchBltMode(canvas, COLORONCOLOR);
+        StretchDIBits(canvas, 0, plotTop, width, plotHeight, 0, 0, columns, plotHeight,
+            pixels.data(), &image, DIB_RGB_COLORS, SRCCOPY);
+        if (previousMode != 0) SetStretchBltMode(canvas, previousMode);
         double duration = 0, position = 0;
         if (FAILED(player->GetDuration(&duration)) || duration <= 0 ||
             FAILED(player->GetPosition(&position))) return;
         const int x = static_cast<int>(position * (width - 1) / duration);
-        if (x > 0) {
-            const int state = SaveDC(canvas);
-            if (state != 0) {
-                IntersectClipRect(canvas, 0, plotTop, x, plotTop + plotHeight);
-                drawPixels(playedPixels);
-                RestoreDC(canvas, state);
-            }
-        }
         RECT line = {x, plotTop, x + 1, plotTop + plotHeight};
-        FillRect(canvas, &line, static_cast<HBRUSH>(GetStockObject(colors.cursorBrush)));
+        FillRect(canvas, &line, static_cast<HBRUSH>(GetStockObject(cursorBrush)));
     }
 };
 
@@ -891,6 +927,8 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
     IAIMPUIComboBox* multiplier = nullptr;
     IAIMPUIComboBox* window = nullptr;
     IAIMPUIComboBox* stripHeight = nullptr;
+    IAIMPUIComboBox* channel = nullptr;
+    IAIMPUIComboBox* paletteChoice = nullptr;
     IAIMPUICheckBox* followTrack = nullptr;
     IAIMPUISlider* scale = nullptr;
     AimpPtr<IUnknown> scaleIdentity;
@@ -945,11 +983,15 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         for (int factor = 1; factor <= maxHeightMultiplier; ++factor) {
             if (!addFactor(stripHeight, factor)) return false;
         }
-        for (const wchar_t* name : windowNames) {
-            auto text = makeString(name);
-            if (!text || FAILED(window->Add(text.get(), 0))) return false;
-        }
-        return true;
+        const auto addNames = [](IAIMPUIComboBox* box, const auto& names) {
+            for (const wchar_t* name : names) {
+                auto text = makeString(name);
+                if (!text || FAILED(box->Add(text.get(), 0))) return false;
+            }
+            return true;
+        };
+        return addNames(channel, channelNames) && addNames(paletteChoice, paletteNames) &&
+            addNames(window, windowNames);
     }
 
     void select(SpectrumSettings values) {
@@ -961,15 +1003,22 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         stripHeight->SetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, values.height - 1);
         followTrack->SetValueAsInt32(AIMPUI_CHECKBOX_PROPID_STATE, values.followTrack);
         scale->SetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, values.logPercent / logPercentStep);
+        channel->SetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, static_cast<INT32>(values.channel));
+        paletteChoice->SetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, static_cast<INT32>(values.palette));
         loading = false;
     }
 
     void save() {
         INT32 factorIndex = -1, windowIndex = -1, heightIndex = -1, scaleIndex = -1;
+        INT32 channelIndex = -1, paletteIndex = -1;
         if (FAILED(multiplier->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &factorIndex)) ||
             FAILED(window->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &windowIndex)) ||
             FAILED(stripHeight->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &heightIndex)) ||
             FAILED(scale->GetValueAsInt32(AIMPUI_SLIDER_PROPID_VALUE, &scaleIndex)) ||
+            FAILED(channel->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &channelIndex)) ||
+            FAILED(paletteChoice->GetValueAsInt32(AIMPUI_COMBOBOX_PROPID_ITEMINDEX, &paletteIndex)) ||
+            paletteIndex < 0 || paletteIndex >= static_cast<int>(paletteNames.size()) ||
+            channelIndex < 0 || channelIndex >= static_cast<int>(channelNames.size()) ||
             scaleIndex < 0 || scaleIndex > logScaleMax || heightIndex < 0 || heightIndex >= maxHeightMultiplier ||
             factorIndex < 0 || static_cast<size_t>(factorIndex) >= fftMultipliers.size() ||
             windowIndex < 0 || static_cast<size_t>(windowIndex) >= windowNames.size()) return;
@@ -977,22 +1026,29 @@ class OptionsFrame final : public IAIMPOptionsDialogFrame, public IAIMPUIChangeE
         INT32 follow = 0;
         if (FAILED(followTrack->GetValueAsInt32(AIMPUI_CHECKBOX_PROPID_STATE, &follow))) return;
         const SpectrumSettings chosen{static_cast<UINT16>(fftMultipliers[factorIndex]), static_cast<WindowFunction>(windowIndex),
-            static_cast<UINT16>(heightIndex + 1), static_cast<UINT8>(follow == AIMPUI_CHECKSTATE_CHECKED),
-            static_cast<UINT8>(logPercentStep * scaleIndex)};
+            static_cast<UINT8>(heightIndex + 1), static_cast<UINT8>(follow == AIMPUI_CHECKSTATE_CHECKED),
+            static_cast<UINT8>(logPercentStep * scaleIndex), static_cast<ChannelMode>(channelIndex),
+            static_cast<PaletteMode>(paletteIndex)};
         const auto previous = settings.load();
-        if (chosen.sameAnalysis(previous) && chosen.followTrack == previous.followTrack) return;
+        if (chosen == previous) return;
         auto multiplierPath = makeString(multiplierKey);
         auto windowPath = makeString(windowKey);
         auto heightPath = makeString(heightKey);
         const auto followPath = makeString(followKey);
         const auto scalePath = makeString(logPercentKey);
-        if (!multiplierPath || !windowPath || !heightPath || !followPath || !scalePath) return;
+        const auto channelPath = makeString(channelKey);
+        const auto palettePath = makeString(paletteKey);
+        if (!multiplierPath || !windowPath || !heightPath || !followPath || !scalePath ||
+            !channelPath || !palettePath) return;
         const auto persist = [&](SpectrumSettings values) {
             return SUCCEEDED(config->SetValueAsInt32(multiplierPath.get(), values.multiplier)) &&
                 SUCCEEDED(config->SetValueAsInt32(windowPath.get(), static_cast<INT32>(values.window))) &&
                 SUCCEEDED(config->SetValueAsInt32(heightPath.get(), values.height)) &&
                 SUCCEEDED(config->SetValueAsInt32(followPath.get(), values.followTrack)) &&
-                SUCCEEDED(config->SetValueAsInt32(scalePath.get(), values.logPercent)) && SUCCEEDED(config->FlushCache());
+                SUCCEEDED(config->SetValueAsInt32(scalePath.get(), values.logPercent)) &&
+                SUCCEEDED(config->SetValueAsInt32(channelPath.get(), static_cast<INT32>(values.channel))) &&
+                SUCCEEDED(config->SetValueAsInt32(palettePath.get(), static_cast<INT32>(values.palette))) &&
+                SUCCEEDED(config->FlushCache());
         };
         const bool resize = chosen.height != previous.height || chosen.followTrack != previous.followTrack;
         switchingLayout.store(resize);
@@ -1039,7 +1095,9 @@ public:
         form->SetValueAsInt32(AIMPUI_FORM_PROPID_BORDERSTYLE, AIMPUI_FLAGS_BORDERSTYLE_NONE);
         if (!createChoice(ui.get(), L"Множитель FFT", 12, &multiplier) ||
             !createChoice(ui.get(), L"Оконная функция", 52, &window) ||
-            !createChoice(ui.get(), L"Высота полосы", 92, &stripHeight) || !createScale(ui.get()) || !populateChoices()) {
+            !createChoice(ui.get(), L"Высота полосы", 92, &stripHeight) || !createScale(ui.get()) ||
+            !createChoice(ui.get(), L"Каналы", 182, &channel) ||
+            !createChoice(ui.get(), L"Палитра", 222, &paletteChoice) || !populateChoices()) {
             DestroyFrame();
             return nullptr;
         }
@@ -1047,7 +1105,7 @@ public:
         if (!caption || FAILED(ui->CreateControl(form, form, nullptr, static_cast<IAIMPUIChangeEvents*>(this),
             IID_IAIMPUICheckBox, reinterpret_cast<void**>(&followTrack))) ||
             FAILED(followTrack->SetValueAsObject(AIMPUI_CHECKBOX_PROPID_CAPTION, caption.get())) ||
-            FAILED(followTrack->SetPlacement({ualNone, {}, {1, 1, 0, 0}, {12, 186, 380, 212}}))) {
+            FAILED(followTrack->SetPlacement({ualNone, {}, {1, 1, 0, 0}, {12, 262, 380, 288}}))) {
             DestroyFrame();
             return nullptr;
         }
@@ -1060,6 +1118,8 @@ public:
         if (multiplier) std::exchange(multiplier, nullptr)->Release();
         if (window) std::exchange(window, nullptr)->Release();
         if (stripHeight) std::exchange(stripHeight, nullptr)->Release();
+        if (channel) std::exchange(channel, nullptr)->Release();
+        if (paletteChoice) std::exchange(paletteChoice, nullptr)->Release();
         if (followTrack) std::exchange(followTrack, nullptr)->Release();
         scaleIdentity.reset();
         if (scale) std::exchange(scale, nullptr)->Release();
@@ -1071,7 +1131,7 @@ public:
     }
 
     void WINAPI Notification(INT32 id) override {
-        if (!multiplier || !window || !stripHeight || !followTrack || !scale) return;
+        if (!multiplier || !window || !stripHeight || !channel || !paletteChoice || !followTrack || !scale) return;
         if (id == AIMP_SERVICE_OPTIONSDIALOG_NOTIFICATION_LOAD) select(settings.load());
         if (id == AIMP_SERVICE_OPTIONSDIALOG_NOTIFICATION_SAVE) save();
         if (id == AIMP_SERVICE_OPTIONSDIALOG_NOTIFICATION_RESET) {
@@ -1081,7 +1141,8 @@ public:
     }
 
     void WINAPI OnChanged(IUnknown* sender) override {
-        if (loading || !multiplier || !window || !stripHeight || !followTrack || !scale || !optionsDialog) return;
+        if (loading || !optionsDialog || !multiplier || !window || !stripHeight || !channel ||
+            !paletteChoice || !followTrack || !scale) return;
         // AIMP's slider tracks a fractional position even when the SDK exposes an integer.
         INT32 index = 0;
         if (sender && sender == scaleIdentity.get() &&
@@ -1099,7 +1160,6 @@ OptionsFrame optionsFrame;
 class Plugin final : public IAIMPPlugin, public IAIMPExternalSettingsDialog {
     LONG references = 1;
     void releaseServices() {
-        if (uiColorSchema) std::exchange(uiColorSchema, nullptr)->Release();
         if (uiMode) std::exchange(uiMode, nullptr)->Release();
         skinSettingsPath.clear();
         if (optionsDialog) std::exchange(optionsDialog, nullptr)->Release();
@@ -1124,7 +1184,7 @@ public:
     PChar WINAPI InfoGet(INT32 field) override {
         static wchar_t name[] = L"Static spectrogram probe";
         static wchar_t author[] = L"HellbringerOnline";
-        static wchar_t description[] = L"Better AIMP 0.1.4";
+        static wchar_t description[] = L"Better AIMP 0.2.0";
         static wchar_t empty[] = L"";
         if (field == AIMP_PLUGIN_INFO_NAME) return name;
         if (field == AIMP_PLUGIN_INFO_AUTHOR) return author;
@@ -1151,7 +1211,6 @@ public:
         if (SUCCEEDED(host->QueryInterface(IID_IAIMPServiceUI, reinterpret_cast<void**>(&rawUI))) && rawUI) {
             AimpPtr<IAIMPServiceUI> ui(rawUI);
             ui->QueryInterface(IID_IAIMPUIMode, reinterpret_cast<void**>(&uiMode));
-            ui->QueryInterface(IID_IAIMPUIColorSchema, reinterpret_cast<void**>(&uiColorSchema));
         }
         IAIMPString* rawSkinPath = nullptr;
         if (SUCCEEDED(host->GetPath(AIMP_CORE_PATH_SKINS, &rawSkinPath)) && rawSkinPath) {
