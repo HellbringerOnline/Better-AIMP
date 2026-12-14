@@ -412,12 +412,19 @@ constexpr DWORD interpolateColor(DWORD from, DWORD to, int position, int range) 
 constexpr auto makePalette(DWORD background, bool light, PaletteMode mode) {
     std::array<std::uint32_t, paletteLevels> palette{};
     constexpr int range = paletteLevels - 1;
+    const DWORD peak = light ? 0x484848 : 0xfafafa;
     constexpr int lastOrangeSample = static_cast<int>(cyanOrangePalette.size()) - 1;
     for (int i = 0; i < paletteLevels; ++i) {
         DWORD color;
         if (mode == PaletteMode::Gray) {
-            color = interpolateColor(background, light ? 0x484848 : 0xfafafa, i, range);
-        } else if (!light && i < static_cast<int>(cyanOrangeDarkTransition.size())) {
+            color = interpolateColor(background, peak, i, range);
+        } else if (light) {
+            const std::array<DWORD, 5> stops{background, 0xffe2c4, 0xf69b46, 0xc4471a, peak};
+            constexpr int lastSegment = static_cast<int>(stops.size()) - 2;
+            const int position = i * (lastSegment + 1);
+            const int segment = std::min(position / range, lastSegment);
+            color = interpolateColor(stops[segment], stops[segment + 1], position - segment * range, range);
+        } else if (i < static_cast<int>(cyanOrangeDarkTransition.size())) {
             color = cyanOrangeDarkTransition[i];
         } else {
             const int position = i * lastOrangeSample;
@@ -425,6 +432,9 @@ constexpr auto makePalette(DWORD background, bool light, PaletteMode mode) {
             const int next = std::min(index + 1, lastOrangeSample);
             color = interpolateColor(cyanOrangePalette[index], cyanOrangePalette[next], position % range, range);
         }
+        constexpr int highlightStart = 448;
+        if (mode == PaletteMode::Orange && !light && i > highlightStart)
+            color = interpolateColor(color, peak, i - highlightStart, range - highlightStart);
         palette[i] = i == 0 || color == 0 ? background : color;
     }
     return palette;
@@ -432,7 +442,9 @@ constexpr auto makePalette(DWORD background, bool light, PaletteMode mode) {
 
 constexpr auto darkCyanOrange = makePalette(darkBackground, false, PaletteMode::Orange);
 static_assert(darkCyanOrange.front() == darkBackground);
-static_assert(darkCyanOrange.back() == cyanOrangePalette.back());
+static_assert(darkCyanOrange.back() == makePalette(darkBackground, false, PaletteMode::Gray).back());
+static_assert(makePalette(lightBackground, true, PaletteMode::Orange).back() ==
+    makePalette(lightBackground, true, PaletteMode::Gray).back());
 static_assert(std::all_of(darkCyanOrange.begin(), darkCyanOrange.end(),
     [](DWORD color) { return colorLuma(color) >= colorLuma(darkBackground); }));
 
@@ -1184,7 +1196,7 @@ public:
     PChar WINAPI InfoGet(INT32 field) override {
         static wchar_t name[] = L"Static spectrogram probe";
         static wchar_t author[] = L"HellbringerOnline";
-        static wchar_t description[] = L"Better AIMP 0.2.0";
+        static wchar_t description[] = L"Better AIMP 0.2.1";
         static wchar_t empty[] = L"";
         if (field == AIMP_PLUGIN_INFO_NAME) return name;
         if (field == AIMP_PLUGIN_INFO_AUTHOR) return author;
